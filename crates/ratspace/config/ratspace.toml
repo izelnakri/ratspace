@@ -70,6 +70,7 @@ keys = [
   { key = "[", action = "PreviousTab" },
   { key = "\\", action = "CycleLayout" },
   { key = "f", action = "ToggleFloatingPane" },
+  { key = "z", action = "ToggleZoom" },
   { key = "h", action = "FocusPreviousPane" },
   { key = "l", action = "FocusNextPane" },
   { key = "a", action = "NextAttention" },

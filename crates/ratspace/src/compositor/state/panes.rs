@@ -759,6 +759,33 @@ impl State {
         Ok(())
     }
 
+    /// Zoom the active pane to fill the tab, or restore the layout (tmux's zoom). Space shows
+    /// every pane in place, so it ignores zoom.
+    pub(super) fn toggle_zoom(&mut self) -> Result<()> {
+        if self.space.visible {
+            return Ok(());
+        }
+        self.begin_pane_animation();
+        let changed = self
+            .multiplexer
+            .as_mut()
+            .is_some_and(Multiplexer::toggle_zoom);
+        if changed && let Some(multiplexer) = &self.multiplexer {
+            let label = if multiplexer.zoomed() {
+                "Zoomed"
+            } else {
+                "Zoom off"
+            };
+            self.notice = Some((std::time::Instant::now(), label));
+        }
+        self.finish_pane_animation();
+        if changed {
+            self.resize_terminal()?;
+            self.request_redraw();
+        }
+        Ok(())
+    }
+
     pub(super) fn toggle_floating_pane(&mut self) -> Result<()> {
         self.begin_pane_animation();
         if let Some(multiplexer) = &mut self.multiplexer {

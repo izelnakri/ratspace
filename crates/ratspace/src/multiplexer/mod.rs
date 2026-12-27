@@ -127,6 +127,8 @@ pub(crate) enum MultiplexerAction {
     CycleLayout,
     /// Toggle the active pane between tiled and floating placement.
     ToggleFloatingPane,
+    /// Fill the tab with the active pane until focus or the layout changes, or restore it.
+    ToggleZoom,
 }
 
 impl MultiplexerAction {
@@ -251,6 +253,10 @@ struct Tab {
     floating: FxHashSet<PaneId>,
     floating_positions: FxHashMap<PaneId, (u16, u16)>,
     floating_sizes: FxHashMap<PaneId, (u16, u16)>,
+    /// The pane filling the tab, as tmux's zoom. Only while it keeps focus and its place in
+    /// the tiled layout ([`Tab::zoomed_pane`]); not saved with sessions or snapshots.
+    #[serde(skip)]
+    zoomed: Option<PaneId>,
 }
 
 impl Multiplexer {
@@ -345,8 +351,19 @@ impl Multiplexer {
     }
 
     /// Returns every pane identifier with its terminal-cell rectangle.
+    /// A zoomed pane takes the whole area; the panes it hides keep their size (they're left
+    /// out, not shrunk), and floating panes stay on top. Space and pane moves use each tab's
+    /// own layout ([`Tab::arrange`]).
     pub(crate) fn arrange(&self, area: Rect) -> Vec<(PaneId, Rect)> {
-        self.active_tab().arrange(area)
+        let tab = self.active_tab();
+        let mut panes = tab.arrange(area);
+        if let Some(zoomed) = tab.zoomed_pane() {
+            panes.retain(|(id, _)| *id == zoomed || tab.floating.contains(id));
+            if let Some((_, rect)) = panes.iter_mut().find(|(id, _)| *id == zoomed) {
+                *rect = area;
+            }
+        }
+        panes
     }
 
     pub(crate) fn tab_arrangements(
@@ -379,7 +396,7 @@ impl Multiplexer {
             return false;
         }
         self.select_tab(index);
-        self.active_tab_mut().active_pane = pane;
+        self.active_tab_mut().focus(pane);
         true
     }
 
@@ -456,7 +473,7 @@ impl Multiplexer {
     }
 
     pub(crate) fn tab_for_pane(&self, pane: PaneId) -> Option<usize> {
-        if self.pane_is_visible(pane) {
+        if self.active_tab().layout.contains(pane) {
             Some(self.active_tab)
         } else {
             self.tabs.iter().position(|tab| tab.layout.contains(pane))
@@ -464,8 +481,41 @@ impl Multiplexer {
     }
 
     /// Returns whether a pane is part of the active tab.
+    /// Shown on the output outside Space: in the active tab and not hidden by a zoomed pane.
     pub(crate) fn pane_is_visible(&self, pane: PaneId) -> bool {
-        self.active_tab().layout.contains(pane)
+        let tab = self.active_tab();
+        tab.layout.contains(pane)
+            && tab
+                .zoomed_pane()
+                .is_none_or(|zoomed| zoomed == pane || tab.floating.contains(&pane))
+    }
+
+    /// Zoom the active pane to fill its tab, or restore the layout. False when there's nothing
+    /// to zoom: an empty tab, a floating pane or a single tiled pane.
+    pub(crate) fn toggle_zoom(&mut self) -> bool {
+        let tab = self.active_tab_mut();
+        let was_zoomed = tab.zoomed_pane().is_some();
+        tab.zoomed = None;
+        if was_zoomed {
+            return true;
+        }
+        let active = tab.active_pane;
+        let tiled = tab
+            .layout
+            .pane_ids()
+            .into_iter()
+            .filter(|id| !tab.floating.contains(id))
+            .count();
+        if !tab.layout.contains(active) || tab.floating.contains(&active) || tiled < 2 {
+            return false;
+        }
+        tab.zoomed = Some(active);
+        true
+    }
+
+    /// Whether the active tab shows one pane zoomed.
+    pub(crate) fn zoomed(&self) -> bool {
+        self.active_tab().zoomed_pane().is_some()
     }
 
     /// Returns the selected layout strategy.
@@ -480,6 +530,7 @@ impl Multiplexer {
     /// Cycles the active tab's layout strategy.
     pub(crate) fn cycle_layout(&mut self) {
         let tab = self.active_tab_mut();
+        tab.zoomed = None;
         tab.mode = tab.mode.next();
         tab.resized_layout = None;
     }
@@ -489,6 +540,7 @@ impl Multiplexer {
         if tab.layout.is_empty() {
             return false;
         }
+        tab.zoomed = None;
         tab.resized_layout = None;
         let pane = tab.active_pane;
         if !tab.floating.insert(pane) {
@@ -588,6 +640,7 @@ impl Multiplexer {
     /// Swaps two pane positions within the active tab's layout.
     pub(crate) fn swap_panes(&mut self, first: PaneId, second: PaneId) -> bool {
         let tab = self.active_tab_mut();
+        tab.zoomed = None;
         if let Some(layout) = &mut tab.resized_layout {
             layout.swap(first, second);
         }
@@ -599,7 +652,7 @@ impl Multiplexer {
             return false;
         }
         let changed = self.active_pane_id() != pane;
-        self.active_tab_mut().active_pane = pane;
+        self.active_tab_mut().focus(pane);
         changed
     }
 
@@ -612,6 +665,9 @@ impl Multiplexer {
         area: Rect,
     ) -> bool {
         let tab = self.active_tab_mut();
+        if !tab.floating.contains(&pane) {
+            tab.zoomed = None;
+        }
         if tab.floating.contains(&pane) {
             let Some((_, current)) = tab.arrange(area).into_iter().find(|(id, _)| *id == pane)
             else {
@@ -877,12 +933,17 @@ impl Tab {
             floating: FxHashSet::default(),
             floating_positions: FxHashMap::default(),
             floating_sizes: FxHashMap::default(),
+            zoomed: None,
         }
     }
 
     fn remove_from_layout(&mut self, id: PaneId) -> bool {
         if !self.layout.remove(id) {
             return false;
+        }
+        // The tiled layout changed: back to it. (A floating pane closing leaves a zoom alone.)
+        if !self.floating.contains(&id) {
+            self.zoomed = None;
         }
         if let Some(layout) = &mut self.resized_layout
             && layout.remove(id)
@@ -910,7 +971,23 @@ impl Tab {
             self.resized_layout = None;
         }
         self.active_pane = new_id;
+        self.zoomed = None;
         true
+    }
+
+    /// Focus a pane of this tab. Moving to another pane ends a zoom, as in tmux.
+    fn focus(&mut self, id: PaneId) {
+        if self.active_pane != id {
+            self.zoomed = None;
+        }
+        self.active_pane = id;
+    }
+
+    /// The zoomed pane, while it still has focus and a place in the tiled layout.
+    fn zoomed_pane(&self) -> Option<PaneId> {
+        self.zoomed.filter(|&id| {
+            id == self.active_pane && self.layout.contains(id) && !self.floating.contains(&id)
+        })
     }
 
     fn arrange(&self, area: Rect) -> Vec<(PaneId, Rect)> {
@@ -1071,4 +1148,115 @@ fn arrange_master_stack(ids: &[PaneId], area: Rect) -> Vec<(PaneId, Rect)> {
         ));
     }
     panes
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+    use SplitAxis::{LeftRight, TopBottom};
+
+    const AREA: Rect = Rect::new(0, 0, 120, 40);
+
+    /// 0 on the left, 1 above 2 on the right; 0 has focus.
+    fn three_panes() -> Multiplexer {
+        let mut tab = Tab::new(PaneId(0), 1);
+        assert!(tab.layout.split(PaneId(0), PaneId(1), LeftRight));
+        assert!(tab.layout.split(PaneId(1), PaneId(2), TopBottom));
+        Multiplexer {
+            panes: Default::default(),
+            next_id: PaneId(3),
+            tabs: vec![tab],
+            active_tab: 0,
+        }
+    }
+
+    #[test]
+    fn zoom_fills_the_tab_and_restores_the_same_layout() {
+        let mut mux = three_panes();
+        let before = mux.arrange(AREA);
+        assert!(mux.toggle_zoom());
+        assert!(mux.zoomed());
+        assert_eq!(mux.arrange(AREA), [(PaneId(0), AREA)]);
+        // Hidden panes stay in the tab (and in Space), only off the output.
+        assert!(mux.pane_is_visible(PaneId(0)));
+        assert!(!mux.pane_is_visible(PaneId(1)));
+        assert_eq!(mux.tab_for_pane(PaneId(1)), Some(0));
+        assert_eq!(mux.space_tabs(AREA)[0].1.len(), 3);
+        assert!(mux.toggle_zoom());
+        assert!(!mux.zoomed());
+        assert_eq!(mux.arrange(AREA), before);
+    }
+
+    #[test]
+    fn floating_panes_stay_on_top_of_a_zoom() {
+        let mut mux = three_panes();
+        mux.active_tab_mut().active_pane = PaneId(2);
+        mux.toggle_active_floating();
+        mux.active_tab_mut().active_pane = PaneId(0);
+        assert!(mux.toggle_zoom());
+        let ids: Vec<_> = mux.arrange(AREA).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [PaneId(0), PaneId(2)]);
+        assert!(mux.pane_is_visible(PaneId(2)));
+    }
+
+    #[test]
+    fn nothing_to_zoom_alone_or_floating() {
+        let mut alone = Multiplexer {
+            panes: Default::default(),
+            next_id: PaneId(1),
+            tabs: vec![Tab::new(PaneId(0), 1)],
+            active_tab: 0,
+        };
+        assert!(!alone.toggle_zoom());
+        let mut mux = three_panes();
+        mux.toggle_active_floating();
+        assert!(!mux.toggle_zoom());
+        assert!(!mux.zoomed());
+    }
+
+    #[test]
+    fn focus_splits_and_layout_changes_end_a_zoom() {
+        let zoomed = || {
+            let mut mux = three_panes();
+            assert!(mux.toggle_zoom());
+            mux
+        };
+        // Another pane takes focus, and coming back doesn't zoom again.
+        let mut mux = zoomed();
+        mux.active_tab_mut().focus(PaneId(1));
+        assert!(!mux.zoomed());
+        mux.active_tab_mut().focus(PaneId(0));
+        assert!(!mux.zoomed());
+        // Focusing the zoomed pane itself keeps it.
+        let mut mux = zoomed();
+        mux.active_tab_mut().focus(PaneId(0));
+        assert!(mux.zoomed());
+
+        let mut mux = zoomed();
+        assert!(mux.active_tab_mut().split(PaneId(0), PaneId(3), LeftRight));
+        assert!(!mux.zoomed());
+        let mut mux = zoomed();
+        mux.cycle_layout();
+        assert!(!mux.zoomed());
+        let mut mux = zoomed();
+        assert!(mux.swap_panes(PaneId(0), PaneId(1)));
+        assert!(!mux.zoomed());
+        let mut mux = zoomed();
+        assert!(mux.resize_pane(PaneId(0), LeftRight, 1, 4, AREA));
+        assert!(!mux.zoomed());
+        let mut mux = zoomed();
+        assert!(mux.active_tab_mut().remove_from_layout(PaneId(2)));
+        assert!(!mux.zoomed());
+    }
+
+    #[test]
+    fn closing_a_floating_pane_keeps_the_zoom() {
+        let mut mux = three_panes();
+        mux.active_tab_mut().active_pane = PaneId(2);
+        mux.toggle_active_floating();
+        mux.active_tab_mut().active_pane = PaneId(0);
+        assert!(mux.toggle_zoom());
+        assert!(mux.active_tab_mut().remove_from_layout(PaneId(2)));
+        assert!(mux.zoomed());
+    }
 }

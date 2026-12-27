@@ -808,6 +808,11 @@ impl State {
                     self.stop_with_error(error.context("toggle floating pane"));
                 }
             }
+            Some(MultiplexerAction::ToggleZoom) => {
+                if let Err(error) = self.toggle_zoom() {
+                    self.stop_with_error(error.context("zoom pane"));
+                }
+            }
             Some(
                 action @ (MultiplexerAction::IncreaseFontSize
                 | MultiplexerAction::DecreaseFontSize

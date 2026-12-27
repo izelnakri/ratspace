@@ -123,7 +123,7 @@ impl Multiplexer {
                 .position(|t| t.id == home && t.layout.contains(id))
                 .or_else(|| self.numbered_tab(numbers[0]))
                 .unwrap();
-            self.active_tab_mut().active_pane = id;
+            self.active_tab_mut().focus(id);
         } else if let Some(i) = previous {
             self.active_tab = i;
         }

@@ -30,6 +30,12 @@ impl Multiplexer {
             } else if tab.active_pane == child {
                 tab.active_pane = shell;
             }
+            // (A zoom follows its pane through the exchange, as focus does.)
+            if tab.zoomed == Some(shell) && !tab.layout.contains(shell) {
+                tab.zoomed = Some(child);
+            } else if tab.zoomed == Some(child) {
+                tab.zoomed = Some(shell);
+            }
             tab.floating.remove(&shell);
             if tab.floating.remove(&child) {
                 tab.floating.insert(shell);
